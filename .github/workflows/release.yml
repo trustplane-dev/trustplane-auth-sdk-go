@@ -1,0 +1,96 @@
+name: Manual Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Semver tag to release, for example v0.1.0-rc.1
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require main
+        run: |
+          if [ "${GITHUB_REF_NAME}" != "main" ]; then
+            echo "release workflow must run from main"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Validate version
+        run: |
+          if ! printf '%s\n' "${{ inputs.version }}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; then
+            echo "version must look like v0.1.0 or v0.1.0-rc.1"
+            exit 1
+          fi
+      - name: Refuse existing tag
+        run: |
+          if git rev-parse -q --verify "refs/tags/${{ inputs.version }}"; then
+            echo "tag already exists"
+            exit 1
+          fi
+      - name: Refuse existing GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ inputs.version }}" >/dev/null 2>&1; then
+            echo "GitHub Release already exists"
+            exit 1
+          fi
+      - name: Full validation
+        run: |
+          ./scripts/check-gofmt.sh
+          go test ./...
+          go vet ./...
+          ./scripts/smoke-local-replace.sh
+          ./scripts/scan-leaks.sh
+          ./scripts/scan-wording.sh
+          for f in scripts/*.sh; do sh -n "$f"; done
+          git diff --check
+      - name: Create annotated tag
+        run: |
+          git config user.name "Medh Mesh"
+          git config user.email "maintainer@trustplane.dev"
+          git tag -a "${{ inputs.version }}" -m "TrustPlane Auth Go SDK ${{ inputs.version }}"
+      - name: Push tag
+        run: git push origin "refs/tags/${{ inputs.version }}"
+      - name: External module smoke
+        run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          go mod init example.com/trustplane-go-sdk-release-smoke
+          go get "github.com/trustplane-dev/trustplane-auth-sdk-go@${{ inputs.version }}"
+          cat > main.go <<'GO'
+          package main
+
+          import (
+            "fmt"
+
+            trustplane "github.com/trustplane-dev/trustplane-auth-sdk-go"
+          )
+
+          func main() {
+            sum := trustplane.BodySHA256([]byte("trustplane"))
+            fmt.Println(trustplane.HeaderAuthorization, sum[:8])
+          }
+          GO
+          go test ./...
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ inputs.version }}" \
+            --draft \
+            --title "TrustPlane Auth Go SDK ${{ inputs.version }}" \
+            --notes "Draft release for TrustPlane Auth Go SDK ${{ inputs.version }}. Verify clean external module import before publishing."
