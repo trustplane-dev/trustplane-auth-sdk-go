@@ -1,0 +1,37 @@
+name: PR
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: ./scripts/check-gofmt.sh
+      - name: test
+        run: go test ./...
+      - name: vet
+        run: go vet ./...
+      - name: conformance tests
+        run: go test ./... -run 'Conformance|Transcript|BodySHA256'
+      - name: clean external module import smoke
+        run: ./scripts/smoke-local-replace.sh
+      - name: leak scan
+        run: ./scripts/scan-leaks.sh
+      - name: premature wording scan
+        run: ./scripts/scan-wording.sh
+      - name: shell syntax
+        run: for f in scripts/*.sh; do sh -n "$f"; done
+      - name: diff check
+        run: git diff --check
