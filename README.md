@@ -1,86 +1,72 @@
 # TrustPlane Auth SDK for Go
 
-Preview Go caller SDK for TrustPlane Auth request signing.
+Caller-side Go SDK for TrustPlane Auth.
 
-This module provides caller-side helpers for:
+The source API supports:
 
-- building `transcript-v1` request material
-- computing body SHA-256 values
-- parsing passport claims needed by signing
-- raw local Ed25519 software signing
-- returning adapter-ready TrustPlane Auth headers
+- importing, exporting, and generating CLI-compatible Ed25519 software keys;
+- issuing the short-lived `passport-v0.1` shape used by the current CLI;
+- exact `transcript-v1` request signing;
+- strict parsing and enforcement of active Control key-grant signing profiles;
+- signed GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, and custom HTTP methods;
+- TA-G1 public auto-enrollment (challenge, server-bound proof, key PoP, submission, retry, secret-capability polling, and runtime activation);
+- compact JWT, AWS IID, and Azure IMDS enrollment proof values;
+- broker IPC v1 request building, Unix-socket calls, and adapter-ready headers.
 
-It does not include a verifier, broker, adapter, policy engine, SPIFFE issuer, deployment code, enrollment flow, or TrustPlane Control API.
+Published packages can lag source changes. Pin a verified release or use a local checkout when evaluating unreleased APIs.
 
-## Install
+## Signed request from a key grant
 
-Preview install command, release-dependent until the tag exists:
-
-```sh
-go get github.com/trustplane-dev/trustplane-auth-sdk-go@v0.1.0-rc.1
-```
-
-Until a release tag exists, test this repository through a local checkout or a temporary `replace` directive.
-
-## Package Name
-
-The root package is named `trustplane`. That keeps imports short and idiomatic:
+Control returns a safe signing profile for a specific active key grant. Decode that JSON into `SigningProfile`, load the corresponding local key, and let `ProtectedClient` issue a fresh passport and sign each request:
 
 ```go
-import trustplane "github.com/trustplane-dev/trustplane-auth-sdk-go"
-```
+var profile trustplane.SigningProfile // json.Unmarshal(Control response, &profile)
+privateKey, err := trustplane.ParsePrivateKeyBase64URL(privateKeyFileContents)
+if err != nil { /* handle */ }
 
-Using `authsdk` would repeat information already present in the module path.
-
-## Minimal Signing Example
-
-```go
-package main
-
-import (
-	"crypto/ed25519"
-	"log"
-
-	trustplane "github.com/trustplane-dev/trustplane-auth-sdk-go"
-)
-
-func main() {
-	var privateKey ed25519.PrivateKey
-	passport := "header.payload.signature"
-
-	signed, err := trustplane.SignRequest(trustplane.ProofInput{
-		PassportToken: passport,
-		PrivateKey:    privateKey,
-		Request: trustplane.RequestInput{
-			Method:          "POST",
-			Scheme:          "https",
-			Authority:       "orders.example",
-			Path:            "/v1/orders",
-			Audience:        "orders-api",
-			RouteID:         "orders.create",
-			ContentEncoding: "identity",
-			Body:            []byte(`{"order_id":"ord_123","amount":"42.00"}`),
-			Headers: []trustplane.Header{
-				{Name: "Content-Type", Value: "application/json"},
-				{Name: "X-TrustPlane-Nonce", Value: "nonce-v1-001"},
-			},
-			HeaderAllowList: []string{"content-type", "x-trustplane-nonce"},
-			Nonce:           "nonce-v1-001",
-		},
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	_ = signed.Headers
+client := trustplane.ProtectedClient{
+    Profile: profile,
+    PrivateKey: privateKey,
 }
+
+response, err := client.Do(
+    context.Background(),
+    profile.Method,
+    "/orders/123?expand=items",
+    nil,
+    http.Header{"Accept": {"application/json"}},
+)
 ```
 
-`SignRequest` reads passport-bound fields from the passport and fails if caller-supplied consistency checks conflict. It does not infer or repair `aud`, `jti`, `iat`, `cnf.kid`, `cnf.key_binding`, or `cnf.public_key_b64url`.
+The client rejects a method or path outside the exact Control profile. `PathPrefix` matching does not match sibling prefixes (`/api` never matches `/apix`). Exact route templates such as `/orders/{id}` require a concrete path such as `/orders/123`; template braces, encoded paths, dot segments, duplicate separators, and non-root trailing slashes fail before signing. Query-only targets such as `?expand=items` retain a literal profile path. Redirects are returned without forwarding TrustPlane credentials.
 
-## Conformance Posture
+## Auto-enrollment
 
-`testdata/conformance/v1` contains public-safe contract vectors copied from the TrustPlane Auth reference. Tests assert exact canonical transcript lines, transcript SHA-256 values, and body SHA-256 values.
+The Enrollment Policy reference is opaque. Control—not the SDK caller—selects the exact source, revision, proof mode, client, Auth Site, and runtime target.
 
-## Security Rule
+```go
+result, err := (&trustplane.EnrollmentClient{}).Enroll(ctx, trustplane.EnrollmentOptions{
+    ControlURL: "https://control.example",
+    EnrollmentPolicyRef: "enrpol_...",
+    Provider: "kubernetes_service_account_oidc",
+    PrivateKey: privateKey,
+    ProofProvider: func(_ context.Context, challenge trustplane.EnrollmentChallenge) (trustplane.EnrollmentProof, error) {
+        token, err := obtainAudienceBoundWorkloadToken(challenge.ExpectedAudience)
+        return trustplane.JWTEnrollmentProof(token), err
+    },
+})
+```
 
-This SDK signs only the verifier-rebuilt request transcript. Raw local signing is software-only and requires an Ed25519 private key whose public key exactly matches the passport `cnf.public_key_b64url` claim.
+The safe result excludes the private key, proof, challenge nonce, PoP signature, and poll capability. Control enrollment requires HTTPS. Proof callbacks run only after the SDK validates Control's immutable source-revision and proof-encoding binding.
+
+Provider credential acquisition remains application-owned: the callback can read a projected token, call cloud metadata with the challenge audience/nonce, or use a workload identity library. The SDK owns the complete Control protocol and supplies exact JWT, AWS IID, and Azure IMDS proof-value helpers. After Control accepts a submission, a polling deadline returns a safe `pending` result with its request ID rather than resubmitting proof material.
+
+## Broker mode
+
+Use `BuildBrokerRequest`, `CallBroker`, and `BrokerHeaders` when key custody and signer selection belong to a local TrustPlane broker. The SDK is only an IPC caller; it does not embed a broker runtime.
+
+## Scope boundary
+
+This package does not embed a verifier, adapter, broker runtime, bundle policy engine, SPIFFE issuer, deployment code, Control administrative API, or Control data model. CLI-only operator and local-demo commands (`verify`, bundle mutation/signing, `auth-plane init`, `up`, and `demo`) remain outside a caller SDK.
+
+Raw local signing is software-only. `remote_kms`, `hardware_local`, and `attested_workload` must be satisfied by an appropriate broker/signer path; the SDK does not relabel an exportable local key.

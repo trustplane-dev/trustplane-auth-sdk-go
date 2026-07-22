@@ -6,6 +6,7 @@
 //
 //	import trustplane "github.com/trustplane-dev/trustplane-auth-sdk-go"
 //
-// This package intentionally does not contain verifier, broker, policy,
-// adapter, enrollment, deployment, or Control-plane code.
+// It also provides the caller side of public enrollment and broker IPC. This
+// package intentionally does not contain verifier, broker runtime, policy,
+// adapter, deployment, or Control administrative code.
 package trustplane
