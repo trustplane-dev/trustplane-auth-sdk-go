@@ -1,15 +1,18 @@
-name: Manual Release
+name: Release Tagged Go SDK
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Semver tag to release, for example v0.1.0-rc.1
+        description: Verified signed semver tag to publish, for example v0.2.2
         required: true
         type: string
 
 permissions:
   contents: write
+
+env:
+  RELEASE_SIGNING_FINGERPRINT: 6F46FDF8F73DDBAAAF5DEBA1FAB81A8805C362CA
 
 jobs:
   release:
@@ -24,21 +27,37 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - name: Validate version
         run: |
           if ! printf '%s\n' "${{ inputs.version }}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; then
-            echo "version must look like v0.1.0 or v0.1.0-rc.1"
+            echo "version must look like v0.2.2 or v0.2.2-rc.1"
             exit 1
           fi
-      - name: Refuse existing tag
+      - name: Verify signed release tag targets main
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          if git rev-parse -q --verify "refs/tags/${{ inputs.version }}"; then
-            echo "tag already exists"
+          if ! git rev-parse -q --verify "refs/tags/$RELEASE_VERSION" >/dev/null; then
+            echo "missing release tag: $RELEASE_VERSION"
             exit 1
           fi
+          if [ "$(git rev-parse "$RELEASE_VERSION^{commit}")" != "$(git rev-parse HEAD)" ]; then
+            echo "release tag must target the dispatched main commit"
+            exit 1
+          fi
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          gpg --batch --import .github/release-signing-key.asc
+          if ! verification="$(git verify-tag --raw "$RELEASE_VERSION" 2>&1)"; then
+            printf '%s\n' "$verification"
+            exit 1
+          fi
+          printf '%s\n' "$verification"
+          printf '%s\n' "$verification" | grep -F "[GNUPG:] VALIDSIG $RELEASE_SIGNING_FINGERPRINT " >/dev/null
       - name: Refuse existing GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,20 +76,15 @@ jobs:
           ./scripts/scan-wording.sh
           for f in scripts/*.sh; do sh -n "$f"; done
           git diff --check
-      - name: Create annotated tag
-        run: |
-          git config user.name "Medh Mesh"
-          git config user.email "maintainer@trustplane.dev"
-          git tag -a "${{ inputs.version }}" -m "TrustPlane Auth Go SDK ${{ inputs.version }}"
-      - name: Push tag
-        run: git push origin "refs/tags/${{ inputs.version }}"
       - name: External module smoke
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           cd "$tmp"
           go mod init example.com/trustplane-go-sdk-release-smoke
-          go get "github.com/trustplane-dev/trustplane-auth-sdk-go@${{ inputs.version }}"
+          go get "github.com/trustplane-dev/trustplane-auth-sdk-go@$RELEASE_VERSION"
           cat > main.go <<'GO'
           package main
 
@@ -93,4 +107,4 @@ jobs:
           gh release create "${{ inputs.version }}" \
             --draft \
             --title "TrustPlane Auth Go SDK ${{ inputs.version }}" \
-            --notes "Draft release for TrustPlane Auth Go SDK ${{ inputs.version }}. Verify clean external module import before publishing."
+            --notes "Verified signed TrustPlane Auth Go SDK release ${{ inputs.version }}."
