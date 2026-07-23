@@ -15,6 +15,14 @@ The source API supports:
 
 Published packages can lag source changes. Pin a verified release or use a local checkout when evaluating unreleased APIs.
 
+## Install
+
+Install a verified release with an explicit module version:
+
+```sh
+go get github.com/trustplane-dev/trustplane-auth-sdk-go@v0.2.2
+```
+
 ## Signed request from a key grant
 
 Control returns a safe signing profile for a specific active key grant. Decode that JSON into `SigningProfile`, load the corresponding local key, and let `ProtectedClient` issue a fresh passport and sign each request:

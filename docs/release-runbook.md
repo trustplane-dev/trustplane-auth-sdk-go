@@ -1,33 +1,30 @@
-# Go SDK Release Runbook
+# Go SDK release runbook
 
-This repository uses normal Go module distribution. No package registry is required.
+The Go SDK is distributed as a normal Go module. A signed semver tag is the immutable release artifact; no package-registry upload is required.
 
-## Version Policy
+## Release contract
 
-- Use semver tags such as `v0.1.0-rc.1`.
-- Release candidates may use prerelease suffixes.
-- Do not overwrite an existing tag.
-- Do not overwrite an existing GitHub Release.
-- Do not publish or move a floating tag named `latest`.
+- Release tags use semver, for example `v0.2.2` or `v0.2.3-rc.1`.
+- The tag must be an annotated, GPG-signed tag made by `Medh Mesh <maintainer@trustplane.dev>` with fingerprint `6F46FDF8F73DDBAAAF5DEBA1FAB81A8805C362CA`.
+- The tag must target the exact current `main` commit. Never move, overwrite, or reuse a release tag.
+- The GitHub workflow verifies the tag against `.github/release-signing-key.asc`, runs the release validation, performs a clean external import, and creates a draft GitHub Release.
 
-## Manual Release Path
+## Release procedure
 
-1. Merge reviewed SDK changes to `main`.
-2. Run the full PR validation workflow on `main`.
-3. Run a clean external module import smoke test from a temporary directory using the intended module version.
-4. Confirm public docs updates are prepared but not published before the verified release exists.
-5. Run the manual release workflow from `main` with the explicit version input.
-6. Review the draft GitHub Release notes and attached metadata.
-7. Publish the GitHub Release only after tag, tests, and external module import verification pass.
+1. Merge the reviewed SDK change to `main` after its required checks pass.
+2. Check out the current `main` and make the signed tag:
 
-## Partial-Failure Recovery
+   ```sh
+   git tag -s v0.2.2 -m "TrustPlane Auth Go SDK v0.2.2"
+   git tag -v v0.2.2
+   git push origin v0.2.2
+   ```
 
-- If tag creation fails before the tag exists, fix the issue and rerun.
-- If tag push succeeds but the post-tag external module smoke fails, do not create or publish a release. Inspect whether the tag resolves through normal Go module tooling, keep the tag immutable, and prepare a corrective follow-up tag after review.
-- If the tag exists but draft release creation fails, inspect the tag target, create the draft release manually or rerun only after confirming the workflow refuses overwrite safely.
-- If a draft release exists but validation was incomplete, delete the draft only after confirming no public release was published.
-- If a public release is accidentally published before verification, treat it as an incident and do not overwrite the tag; publish a corrective follow-up only after review.
+3. Dispatch `.github/workflows/release.yml` from `main` with `version=v0.2.2`.
+4. Confirm its external `go get` smoke succeeds, then review and publish the generated draft GitHub Release.
 
-## Docs Requirement
+If a signed tag resolves but the workflow fails, keep the tag immutable and ship any correction under a new version.
 
-After a verified release exists, update the TrustPlane Auth docs site with the real module version and installation posture. Do not publish docs that imply availability before the tag resolves through normal Go module tooling.
+## Documentation
+
+Update public installation documentation only after the signed tag resolves through normal Go module tooling.
