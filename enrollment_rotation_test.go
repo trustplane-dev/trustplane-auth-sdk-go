@@ -26,7 +26,6 @@ func TestEnrollmentKeyRotationTranscriptMatchesFrozenFixture(t *testing.T) {
 		NewKey         string `json:"new_public_key_b64url"`
 		IssuedAt       string `json:"issued_at"`
 		ExpiresAt      string `json:"expires_at"`
-		ProofIdentity  string `json:"proof_identity_sha256"`
 		ProofDigest    string `json:"proof_digest_sha256"`
 		Transcript     string `json:"transcript_utf8"`
 	}
@@ -36,7 +35,7 @@ func TestEnrollmentKeyRotationTranscriptMatchesFrozenFixture(t *testing.T) {
 	issued, _ := time.Parse(time.RFC3339, f.IssuedAt)
 	expires, _ := time.Parse(time.RFC3339, f.ExpiresAt)
 	challenge := EnrollmentKeyRotationChallenge{EnrollmentChallenge: EnrollmentChallenge{ChallengeID: f.ChallengeID, Nonce: f.Nonce, EnrollmentPolicyRef: f.Policy, SourceRevisionID: f.Revision}, OldKeyID: f.OldKey, OldKeyFingerprintSHA256: f.OldFingerprint, TargetDistributionTargetID: f.Target, ClientID: f.Client, AuthFleetID: f.Fleet, AuthSiteID: f.Site}
-	if got := string(EnrollmentKeyRotationTranscript(challenge, f.NewKey, issued, expires, f.ProofDigest, f.ProofIdentity)); got != f.Transcript {
+	if got := string(EnrollmentKeyRotationTranscript(challenge, f.NewKey, issued, expires, f.ProofDigest)); got != f.Transcript {
 		t.Fatalf("rotation transcript mismatch\n got: %q\nwant: %q", got, f.Transcript)
 	}
 }
