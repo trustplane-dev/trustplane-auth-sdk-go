@@ -1,0 +1,19 @@
+{
+  "transcript_version": "trustplane-enrollment-key-rotation-v1",
+  "challenge_id": "ta-rotate-challenge-fixture",
+  "nonce": "nonce-fixture",
+  "enrollment_policy_ref": "enrpol_fixture",
+  "source_revision_id": "revision-fixture",
+  "client_id": "client-fixture",
+  "auth_fleet_id": "fleet-fixture",
+  "auth_site_id": "site-fixture",
+  "target_distribution_target_id": "target-fixture",
+  "old_key_id": "key-fixture-n",
+  "old_key_fingerprint_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "new_public_key_b64url": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "new_public_key_fingerprint_sha256": "sha256:66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925",
+  "issued_at": "2026-07-24T00:00:00Z",
+  "expires_at": "2026-07-24T00:05:00Z",
+  "proof_digest_sha256": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+  "transcript_utf8": "trustplane-enrollment-key-rotation-v1\nPOST\n/v1/public/enrollment/rotation/submissions\nta-rotate-challenge-fixture\nnonce-fixture\nenrpol_fixture\nrevision-fixture\nclient-fixture\nfleet-fixture\nsite-fixture\ntarget-fixture\nkey-fixture-n\nsha256:0000000000000000000000000000000000000000000000000000000000000000\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nsha256:66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925\n2026-07-24T00:00:00Z\n2026-07-24T00:05:00Z\nsha256:3333333333333333333333333333333333333333333333333333333333333333\n"
+}

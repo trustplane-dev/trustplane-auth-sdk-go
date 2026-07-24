@@ -18,11 +18,14 @@ import (
 )
 
 const (
-	EnrollmentChallengePath  = "/v1/public/enrollment/challenges"
-	EnrollmentSubmissionPath = "/v1/public/enrollment/submissions"
-	EnrollmentStatusPath     = "/v1/public/enrollment/status/"
-	EnrollmentPoPDomain      = "trustplane-enrollment-pop-v1"
-	MaxEnrollmentResponse    = 1 << 20
+	EnrollmentChallengePath                = "/v1/public/enrollment/challenges"
+	EnrollmentSubmissionPath               = "/v1/public/enrollment/submissions"
+	EnrollmentStatusPath                   = "/v1/public/enrollment/status/"
+	EnrollmentRotationChallengePath        = "/v1/public/enrollment/rotation/challenges"
+	EnrollmentRotationSubmissionPath       = "/v1/public/enrollment/rotation/submissions"
+	EnrollmentPoPDomain                    = "trustplane-enrollment-pop-v1"
+	EnrollmentKeyRotationTranscriptVersion = "trustplane-enrollment-key-rotation-v1"
+	MaxEnrollmentResponse                  = 1 << 20
 )
 
 type EnrollmentChallenge struct {
@@ -64,6 +67,48 @@ func AzureIMDSEnrollmentProof(pkcs7 []byte, computeMetadata map[string]any) Enro
 
 type EnrollmentProofProvider func(context.Context, EnrollmentChallenge) (EnrollmentProof, error)
 
+type EnrollmentKeyRotationChallenge struct {
+	EnrollmentChallenge
+	OldKeyID                   string `json:"old_key_id"`
+	OldKeyFingerprintSHA256    string `json:"old_key_fingerprint_sha256"`
+	TargetDistributionTargetID string `json:"target_distribution_target_id"`
+	TranscriptVersion          string `json:"transcript_version"`
+	IssuedAt                   string `json:"issued_at"`
+	ClientID                   string `json:"client_id"`
+	AuthFleetID                string `json:"auth_fleet_id"`
+	AuthSiteID                 string `json:"auth_site_id"`
+}
+
+// KeyRotationOptions intentionally requires both private keys. A provider
+// proof never substitutes for the active predecessor key's authorization.
+type KeyRotationOptions struct {
+	ControlURL          string
+	EnrollmentPolicyRef string
+	Provider            string
+	OldKeyID            string
+	OldPrivateKey       ed25519.PrivateKey
+	NewPrivateKey       ed25519.PrivateKey
+	ProofProvider       EnrollmentProofProvider
+	WaitForActivation   bool
+	NoWaitForActivation bool
+	PollInterval        time.Duration
+	Timeout             time.Duration
+	SubmitAttempts      int
+	ClientMetadata      map[string]any
+	// OnRotationSubmitted receives sensitive resume material before polling.
+	// Persist it only in protected caller state; never log it.
+	OnRotationSubmitted func(RotationResume) error
+}
+
+// RotationResume is sensitive because PollCapability authorizes exactly one
+// status request. It is intentionally separate from log-safe EnrollmentResult.
+type RotationResume struct {
+	Version        int
+	RequestID      string
+	PollCapability string
+	ExpiresAt      string
+}
+
 type EnrollmentOptions struct {
 	ControlURL          string
 	EnrollmentPolicyRef string
@@ -87,6 +132,7 @@ type EnrollmentResult struct {
 	Status                     string `json:"status"`
 	DecisionStatus             string `json:"decision_status,omitempty"`
 	RuntimeActivationStatus    string `json:"runtime_activation_status,omitempty"`
+	ActivationStatus           string `json:"activation_status,omitempty"`
 	KeyID                      string `json:"key_id,omitempty"`
 	KeyFingerprint             string `json:"key_fingerprint"`
 	ExpiresAt                  string `json:"expires_at,omitempty"`
@@ -215,11 +261,247 @@ func (c *EnrollmentClient) Enroll(ctx context.Context, input EnrollmentOptions) 
 			return nil, err
 		}
 	}
-	result := enrollmentResultFromStatus(requestID, status, publicKey)
+	result := enrollmentResultFromStatus(requestID, status)
 	if enrollmentFailed(result.Status, result.DecisionStatus, result.RuntimeActivationStatus) {
 		return result, &EnrollmentError{Code: result.Status}
 	}
 	return result, nil
+}
+
+// RotationStatus polls a submitted rotation before a caller creates another
+// challenge. The resume capability is deliberately not returned in the result.
+func (c *EnrollmentClient) RotationStatus(ctx context.Context, controlURL string, resume RotationResume) (*EnrollmentResult, error) {
+	if resume.Version != 1 || !exactEnrollmentValue(resume.RequestID) || !exactEnrollmentValue(resume.PollCapability) {
+		return nil, errors.New("rotation_resume_invalid")
+	}
+	base, err := parseEnrollmentURL(controlURL)
+	if err != nil {
+		return nil, err
+	}
+	var status enrollmentStatus
+	if err := c.doJSON(ctx, base, http.MethodGet, EnrollmentStatusPath+url.PathEscape(resume.RequestID), nil, resume.PollCapability, &status); err != nil {
+		return nil, err
+	}
+	status = normalizeEnrollmentStatus(status)
+	if status.RequestID != resume.RequestID {
+		return nil, errors.New("rotation_response_request_mismatch")
+	}
+	return enrollmentResultFromStatus(resume.RequestID, status), nil
+}
+
+// Rotate submits one old-key-authorized successor. It never calls Enroll as a
+// fallback: missing predecessor material, a pending successor, and a route or
+// transient failure must not create another key.
+func (c *EnrollmentClient) Rotate(ctx context.Context, input KeyRotationOptions) (*EnrollmentResult, error) {
+	if strings.TrimSpace(input.ControlURL) == "" || !exactEnrollmentValue(input.EnrollmentPolicyRef) || !exactEnrollmentValue(input.OldKeyID) {
+		return nil, errors.New("invalid_rotation_request")
+	}
+	if len(input.OldPrivateKey) != ed25519.PrivateKeySize || len(input.NewPrivateKey) != ed25519.PrivateKeySize || input.ProofProvider == nil {
+		return nil, errors.New("invalid_rotation_key_or_proof_provider")
+	}
+	provider := strings.ToLower(strings.TrimSpace(input.Provider))
+	if expectedProofEncoding(provider) == "" && provider != "azure_instance_identity" {
+		return nil, errors.New("unsupported_enrollment_provider")
+	}
+	base, err := parseEnrollmentURL(input.ControlURL)
+	if err != nil {
+		return nil, err
+	}
+	timeout := input.Timeout
+	if timeout == 0 {
+		timeout = 5 * time.Minute
+	}
+	if timeout <= 0 {
+		return nil, errors.New("invalid_enrollment_timeout")
+	}
+	if input.PollInterval < 0 {
+		return nil, errors.New("invalid_enrollment_poll_interval")
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	newPublicKey := input.NewPrivateKey.Public().(ed25519.PublicKey)
+	challengeRequest := map[string]any{"enrollment_policy_ref": input.EnrollmentPolicyRef, "public_key_b64url": base64.RawURLEncoding.EncodeToString(newPublicKey), "old_key_id": input.OldKeyID}
+	if len(input.ClientMetadata) != 0 {
+		challengeRequest["client_metadata"] = input.ClientMetadata
+	}
+	var challenge EnrollmentKeyRotationChallenge
+	if err := c.doJSON(ctx, base, http.MethodPost, EnrollmentRotationChallengePath, challengeRequest, "", &challenge); err != nil {
+		return nil, err
+	}
+	if err := validateRotationChallenge(challenge, input.EnrollmentPolicyRef, input.OldKeyID, provider); err != nil {
+		return nil, err
+	}
+	oldPublicKey := input.OldPrivateKey.Public().(ed25519.PublicKey)
+	if ClientPublicKeyFingerprint(base64.RawURLEncoding.EncodeToString(oldPublicKey)) != challenge.OldKeyFingerprintSHA256 {
+		return nil, errors.New("rotation_old_key_fingerprint_mismatch")
+	}
+	proof, err := input.ProofProvider(ctx, challenge.EnrollmentChallenge)
+	if err != nil {
+		return nil, err
+	}
+	if proof.Encoding != challenge.RequiredProofEncoding || proof.Value == nil {
+		return nil, errors.New("enrollment_required_proof_encoding_mismatch")
+	}
+	proofDigest, err := enrollmentRotationProofDigest(proof)
+	if err != nil {
+		return nil, err
+	}
+	issuedAt, err := time.Parse(time.RFC3339Nano, challenge.IssuedAt)
+	if err != nil {
+		return nil, errors.New("malformed_rotation_challenge")
+	}
+	expiresAt, err := time.Parse(time.RFC3339Nano, challenge.ExpiresAt)
+	if err != nil {
+		return nil, errors.New("malformed_rotation_challenge")
+	}
+	newPublicKeyB64URL := base64.RawURLEncoding.EncodeToString(newPublicKey)
+	oldSignature := ed25519.Sign(input.OldPrivateKey, EnrollmentKeyRotationTranscript(challenge, newPublicKeyB64URL, issuedAt, expiresAt, proofDigest))
+	pop := ed25519.Sign(input.NewPrivateKey, EnrollmentPoPTranscript(challenge.ChallengeID, challenge.Nonce, input.EnrollmentPolicyRef, newPublicKey))
+	submission := map[string]any{
+		"challenge_id": challenge.ChallengeID, "nonce": challenge.Nonce, "proof": proof.Value, "proof_encoding": proof.Encoding,
+		"pop_signature_b64url": base64.RawURLEncoding.EncodeToString(pop), "old_key_id": input.OldKeyID,
+		"old_key_signature_b64url": base64.RawURLEncoding.EncodeToString(oldSignature),
+	}
+	attempts := input.SubmitAttempts
+	if attempts == 0 {
+		attempts = 2
+	}
+	if attempts < 1 || attempts > 5 {
+		return nil, errors.New("invalid_enrollment_submit_attempts")
+	}
+	var status enrollmentStatus
+	for attempt := 0; attempt < attempts; attempt++ {
+		err = c.doJSON(ctx, base, http.MethodPost, EnrollmentRotationSubmissionPath, submission, "", &status)
+		if err == nil || !retryableEnrollmentError(err) || attempt+1 == attempts {
+			break
+		}
+		if !waitEnrollment(ctx, time.Duration(attempt+1)*100*time.Millisecond) {
+			return nil, errors.New("enrollment_timeout")
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	status = normalizeEnrollmentStatus(status)
+	requestID := firstEnrollmentValue(status.RequestID, status.ID)
+	if requestID == "" {
+		return nil, errors.New("malformed_enrollment_submission")
+	}
+	if input.OnRotationSubmitted != nil {
+		if err := input.OnRotationSubmitted(RotationResume{Version: 1, RequestID: requestID, PollCapability: challenge.PollCapability, ExpiresAt: challenge.ExpiresAt}); err != nil {
+			return nil, err
+		}
+	}
+	if !input.NoWaitForActivation || input.WaitForActivation {
+		if !enrollmentTerminal(status) {
+			interval := input.PollInterval
+			if interval == 0 {
+				interval = 2 * time.Second
+			}
+			status, err = c.poll(ctx, base, requestID, challenge.PollCapability, interval)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	result := enrollmentResultFromStatus(requestID, status)
+	if result.Status == "active" && (result.KeyID == "" || result.KeyFingerprint != ClientPublicKeyFingerprint(newPublicKeyB64URL) || result.RuntimeActivationStatus != "active" || result.ActivationStatus != "active") {
+		return nil, errors.New("rotation_response_key_fingerprint_mismatch")
+	}
+	if enrollmentFailed(result.Status, result.DecisionStatus, result.RuntimeActivationStatus) {
+		return result, &EnrollmentError{Code: result.Status}
+	}
+	return result, nil
+}
+
+func EnrollmentKeyRotationTranscript(challenge EnrollmentKeyRotationChallenge, newPublicKeyB64URL string, issuedAt, expiresAt time.Time, proofDigestSHA256 string) []byte {
+	return []byte(strings.Join([]string{
+		EnrollmentKeyRotationTranscriptVersion, "POST", EnrollmentRotationSubmissionPath, challenge.ChallengeID, challenge.Nonce,
+		challenge.EnrollmentPolicyRef, challenge.SourceRevisionID, challenge.ClientID, challenge.AuthFleetID, challenge.AuthSiteID,
+		challenge.TargetDistributionTargetID, challenge.OldKeyID, challenge.OldKeyFingerprintSHA256, newPublicKeyB64URL,
+		ClientPublicKeyFingerprint(newPublicKeyB64URL), issuedAt.UTC().Format(time.RFC3339Nano), expiresAt.UTC().Format(time.RFC3339Nano),
+		proofDigestSHA256, "",
+	}, "\n"))
+}
+
+func ClientPublicKeyFingerprint(publicKeyB64URL string) string {
+	decoded, err := base64.RawURLEncoding.DecodeString(publicKeyB64URL)
+	if err != nil || len(decoded) != ed25519.PublicKeySize {
+		return ""
+	}
+	return sha256Prefixed(decoded)
+}
+
+func validRotationSHA256(value string) bool {
+	if !strings.HasPrefix(value, "sha256:") || len(strings.TrimPrefix(value, "sha256:")) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(strings.TrimPrefix(value, "sha256:"))
+	return err == nil
+}
+
+func sha256Prefixed(value []byte) string {
+	sum := sha256.Sum256(value)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func validateRotationChallenge(challenge EnrollmentKeyRotationChallenge, policyRef, oldKeyID, provider string) error {
+	if challenge.TranscriptVersion != EnrollmentKeyRotationTranscriptVersion || challenge.OldKeyID != oldKeyID || !validRotationSHA256(challenge.OldKeyFingerprintSHA256) || !exactEnrollmentValue(challenge.TargetDistributionTargetID) || !exactEnrollmentValue(challenge.ClientID) || !exactEnrollmentValue(challenge.AuthFleetID) || !exactEnrollmentValue(challenge.AuthSiteID) || !exactEnrollmentValue(challenge.IssuedAt) {
+		return errors.New("malformed_rotation_challenge")
+	}
+	return validateEnrollmentChallenge(challenge.EnrollmentChallenge, policyRef, provider)
+}
+
+func enrollmentRotationProofDigest(proof EnrollmentProof) (string, error) {
+	switch proof.Encoding {
+	case "jwt_compact":
+		value, ok := proof.Value.(string)
+		if !ok || value == "" {
+			return "", errors.New("invalid_rotation_proof")
+		}
+		return sha256Prefixed([]byte(value)), nil
+	case "aws_iid_base64":
+		value, ok := proof.Value.(map[string]string)
+		if !ok {
+			return "", errors.New("invalid_rotation_proof")
+		}
+		document, err := base64.RawStdEncoding.DecodeString(value["document_b64"])
+		if err != nil {
+			return "", errors.New("invalid_rotation_proof")
+		}
+		signature, err := base64.RawStdEncoding.DecodeString(value["signature_b64"])
+		if err != nil || len(document) == 0 || len(signature) == 0 {
+			return "", errors.New("invalid_rotation_proof")
+		}
+		payload := appendLengthPrefixed(document, signature)
+		return sha256Prefixed(payload), nil
+	case "azure_imds_attested_document_base64":
+		value, ok := proof.Value.(map[string]any)
+		if !ok {
+			return "", errors.New("invalid_rotation_proof")
+		}
+		encoded, ok := value["pkcs7_b64"].(string)
+		if !ok {
+			return "", errors.New("invalid_rotation_proof")
+		}
+		pkcs7, err := base64.RawStdEncoding.DecodeString(encoded)
+		if err != nil || len(pkcs7) == 0 {
+			return "", errors.New("invalid_rotation_proof")
+		}
+		return sha256Prefixed(pkcs7), nil
+	default:
+		return "", errors.New("invalid_rotation_proof")
+	}
+}
+
+func appendLengthPrefixed(first, second []byte) []byte {
+	result := make([]byte, 0, len(first)+len(second)+8)
+	for _, value := range [][]byte{first, second} {
+		length := len(value)
+		result = append(result, byte(length>>24), byte(length>>16), byte(length>>8), byte(length))
+		result = append(result, value...)
+	}
+	return result
 }
 
 func EnrollmentPoPTranscript(challengeID, nonce, policyRef string, publicKey ed25519.PublicKey) []byte {
@@ -403,14 +685,9 @@ func enrollmentFailed(status, decision, activation string) bool {
 	return false
 }
 
-func enrollmentResultFromStatus(requestID string, status enrollmentStatus, publicKey ed25519.PublicKey) *EnrollmentResult {
+func enrollmentResultFromStatus(requestID string, status enrollmentStatus) *EnrollmentResult {
 	status = normalizeEnrollmentStatus(status)
-	fingerprint := status.KeyFingerprint
-	if fingerprint == "" {
-		sum := sha256.Sum256(publicKey)
-		fingerprint = "sha256:" + hex.EncodeToString(sum[:])
-	}
-	return &EnrollmentResult{RequestID: requestID, Status: status.Status, DecisionStatus: status.DecisionStatus, RuntimeActivationStatus: status.RuntimeActivationStatus, KeyID: status.CreatedKeyID, KeyFingerprint: fingerprint, ExpiresAt: status.KeyExpiresAt, TargetConfigurationVersion: status.TargetConfigurationVersion}
+	return &EnrollmentResult{RequestID: requestID, Status: status.Status, DecisionStatus: status.DecisionStatus, RuntimeActivationStatus: status.RuntimeActivationStatus, ActivationStatus: status.ActivationStatus, KeyID: status.CreatedKeyID, KeyFingerprint: status.KeyFingerprint, ExpiresAt: status.KeyExpiresAt, TargetConfigurationVersion: status.TargetConfigurationVersion}
 }
 
 func retryableEnrollmentError(err error) bool {
