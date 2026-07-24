@@ -10,6 +10,7 @@ The source API supports:
 - strict parsing and enforcement of active Control key-grant signing profiles;
 - signed GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, and custom HTTP methods;
 - TA-G1 public auto-enrollment (challenge, server-bound proof, key PoP, submission, retry, secret-capability polling, and runtime activation);
+- proof-of-possession workload-profile resolution for an enrolled local Ed25519 key, with bounded caching and local route selection;
 - compact JWT, AWS IID, and Azure IMDS enrollment proof values;
 - broker IPC v1 request building, Unix-socket calls, and adapter-ready headers.
 
@@ -68,6 +69,36 @@ result, err := (&trustplane.EnrollmentClient{}).Enroll(ctx, trustplane.Enrollmen
 The safe result excludes the private key, proof, challenge nonce, PoP signature, and poll capability. Control enrollment requires HTTPS. Proof callbacks run only after the SDK validates Control's immutable source-revision and proof-encoding binding.
 
 Provider credential acquisition remains application-owned: the callback can read a projected token, call cloud metadata with the challenge audience/nonce, or use a workload identity library. The SDK owns the complete Control protocol and supplies exact JWT, AWS IID, and Azure IMDS proof-value helpers. After Control accepts a submission, a polling deadline returns a safe `pending` result with its request ID rather than resubmitting proof material.
+
+## Workload profile resolution
+
+Once an enrolled key has been activated and the exact target configuration is
+acknowledged, resolve its own public signing profiles without a Control Read
+Token or manually supplied signing profile:
+
+```go
+resolved, err := (&trustplane.WorkloadProfileClient{}).Resolve(ctx, trustplane.WorkloadProfileOptions{
+    ControlURL: "https://control.example",
+    EnrollmentPolicyRef: "enrpol_...",
+    KeyID: enrolledKeyID,
+    PrivateKey: privateKey,
+})
+if err != nil { /* transient or safe generic public failure */ }
+if resolved.State == "pending" { /* wait resolved.RetryAfter; do not re-enroll */ }
+if resolved.State == "inactive_key" { /* enroll at most once with a new key */ }
+
+profile, err := resolved.Select(http.MethodGet, "/api/customers")
+if err != nil { /* no route, or ambiguous profile: fail closed */ }
+client := trustplane.ProtectedClient{Profile: profile, PrivateKey: privateKey}
+```
+
+The resolver creates a server-issued single-use challenge, signs the frozen
+`trustplane-workload-profile-resolution-pop-v1` UTF-8 transcript locally, and
+only sends the signature. It validates the policy fingerprint, key binding,
+`Cache-Control: no-store`, expiry/refresh boundaries, 128-profile response
+bound, deterministic order, and the fixed 15-second pending retry header before exposing
+profiles. The in-memory cache never outlives the earliest enrolled-key expiry,
+profile expiry, or server refresh boundary.
 
 ## Broker mode
 
