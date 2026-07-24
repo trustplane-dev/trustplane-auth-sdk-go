@@ -69,6 +69,7 @@ type WorkloadSigningProfile struct {
 	ProfileVersion                         string    `json:"profile_version"`
 	AuthBaseURL                            string    `json:"auth_base_url"`
 	KeyID                                  string    `json:"key_id"`
+	KID                                    string    `json:"kid"`
 	Subject                                string    `json:"subject"`
 	Issuer                                 string    `json:"issuer"`
 	TrustDomain                            string    `json:"trust_domain"`
@@ -89,7 +90,7 @@ func (p WorkloadSigningProfile) SigningProfile() SigningProfile {
 		State:                      "active",
 		KeyExpiresAt:               p.ExpiresAt.UTC().Format(time.RFC3339),
 		RequestBaseURL:             p.AuthBaseURL,
-		KeyID:                      p.KeyID,
+		KeyID:                      p.KID,
 		Subject:                    p.Subject,
 		TrustDomain:                p.TrustDomain,
 		Issuer:                     p.Issuer,
@@ -109,7 +110,7 @@ func (p WorkloadSigningProfile) SigningProfile() SigningProfile {
 func (p WorkloadSigningProfile) Validate(now time.Time) error {
 	for name, value := range map[string]string{
 		"profile_id": p.ProfileID, "profile_version": p.ProfileVersion,
-		"auth_base_url": p.AuthBaseURL, "key_id": p.KeyID,
+		"auth_base_url": p.AuthBaseURL, "key_id": p.KeyID, "kid": p.KID,
 		"subject": p.Subject, "issuer": p.Issuer, "trust_domain": p.TrustDomain,
 		"audience": p.Audience, "canonical_route_id": p.CanonicalRouteID,
 		"method": p.Method, "route_match_type": p.RouteMatchType,
@@ -154,6 +155,7 @@ type WorkloadProfileResult struct {
 	State                   string
 	PolicyFingerprintSHA256 string
 	KeyID                   string
+	SigningKID              string
 	KeyExpiresAt            time.Time
 	RefreshAt               time.Time
 	RetryAfter              time.Duration
@@ -241,6 +243,7 @@ type workloadProfileResolveResponse struct {
 	State                   string                           `json:"state"`
 	PolicyFingerprintSHA256 string                           `json:"policy_fingerprint_sha256"`
 	KeyID                   string                           `json:"key_id"`
+	SigningKID              string                           `json:"signing_kid"`
 	KeyExpiresAtUnix        int64                            `json:"key_expires_at_unix"`
 	RefreshAtUnix           int64                            `json:"refresh_at_unix"`
 	RetryAfterSeconds       int64                            `json:"retry_after_seconds,omitempty"`
@@ -252,6 +255,7 @@ type workloadProfileResponseProfile struct {
 	ProfileVersion                         string `json:"profile_version"`
 	AuthBaseURL                            string `json:"auth_base_url"`
 	KeyID                                  string `json:"key_id"`
+	KID                                    string `json:"kid"`
 	Subject                                string `json:"subject"`
 	Issuer                                 string `json:"issuer"`
 	TrustDomain                            string `json:"trust_domain"`
@@ -464,12 +468,12 @@ func validateWorkloadProfileChallenge(challenge WorkloadProfileChallenge, now ti
 }
 
 func validateWorkloadProfileResponse(response workloadProfileResolveResponse, policyRef, keyID string, now time.Time) (WorkloadProfileResult, error) {
-	if !exactWorkloadProfileValue(response.PolicyFingerprintSHA256) || response.PolicyFingerprintSHA256 != WorkloadProfilePolicyFingerprint(policyRef) || !exactWorkloadProfileValue(response.KeyID) || response.KeyID != keyID || response.KeyExpiresAtUnix <= 0 || response.RefreshAtUnix <= 0 || response.RefreshAtUnix > response.KeyExpiresAtUnix || response.Profiles == nil || len(response.Profiles) > MaxWorkloadProfileProfiles {
+	if !exactWorkloadProfileValue(response.PolicyFingerprintSHA256) || response.PolicyFingerprintSHA256 != WorkloadProfilePolicyFingerprint(policyRef) || !exactWorkloadProfileValue(response.KeyID) || response.KeyID != keyID || !exactWorkloadProfileValue(response.SigningKID) || response.KeyExpiresAtUnix <= 0 || response.RefreshAtUnix <= 0 || response.RefreshAtUnix > response.KeyExpiresAtUnix || response.Profiles == nil || len(response.Profiles) > MaxWorkloadProfileProfiles {
 		return WorkloadProfileResult{}, errors.New("invalid_workload_profile_response")
 	}
 	keyExpiry := time.Unix(response.KeyExpiresAtUnix, 0).UTC()
 	refreshAt := time.Unix(response.RefreshAtUnix, 0).UTC()
-	result := WorkloadProfileResult{State: response.State, PolicyFingerprintSHA256: response.PolicyFingerprintSHA256, KeyID: response.KeyID, KeyExpiresAt: keyExpiry, RefreshAt: refreshAt, Profiles: make([]WorkloadSigningProfile, 0, len(response.Profiles))}
+	result := WorkloadProfileResult{State: response.State, PolicyFingerprintSHA256: response.PolicyFingerprintSHA256, KeyID: response.KeyID, SigningKID: response.SigningKID, KeyExpiresAt: keyExpiry, RefreshAt: refreshAt, Profiles: make([]WorkloadSigningProfile, 0, len(response.Profiles))}
 	switch response.State {
 	case "active":
 		if len(response.Profiles) == 0 || response.RetryAfterSeconds != 0 || !keyExpiry.After(now) || !refreshAt.After(now) {
@@ -492,13 +496,13 @@ func validateWorkloadProfileResponse(response workloadProfileResolveResponse, po
 	for _, rawProfile := range response.Profiles {
 		profile := WorkloadSigningProfile{
 			ProfileID: rawProfile.ProfileID, ProfileVersion: rawProfile.ProfileVersion, AuthBaseURL: rawProfile.AuthBaseURL,
-			KeyID: rawProfile.KeyID, Subject: rawProfile.Subject, Issuer: rawProfile.Issuer, TrustDomain: rawProfile.TrustDomain,
+			KeyID: rawProfile.KeyID, KID: rawProfile.KID, Subject: rawProfile.Subject, Issuer: rawProfile.Issuer, TrustDomain: rawProfile.TrustDomain,
 			Audience: rawProfile.Audience, CanonicalRouteID: rawProfile.CanonicalRouteID, Method: rawProfile.Method,
 			RouteMatchType: rawProfile.RouteMatchType, RoutePath: rawProfile.RoutePath,
 			AcknowledgedTargetConfigurationVersion: rawProfile.AcknowledgedTargetConfigurationVersion,
 			ExpiresAt:                              time.Unix(rawProfile.ExpiresAtUnix, 0).UTC(), RefreshAt: time.Unix(rawProfile.RefreshAtUnix, 0).UTC(),
 		}
-		if profile.KeyID != keyID || profile.ExpiresAt.After(keyExpiry) || profile.RefreshAt.After(profile.ExpiresAt) {
+		if profile.KeyID != keyID || profile.KID != response.SigningKID || profile.ExpiresAt.After(keyExpiry) || profile.RefreshAt.After(profile.ExpiresAt) {
 			return WorkloadProfileResult{}, errors.New("invalid_workload_profile_response")
 		}
 		if err := profile.Validate(now); err != nil {

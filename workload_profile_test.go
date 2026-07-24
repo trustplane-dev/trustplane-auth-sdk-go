@@ -114,14 +114,14 @@ func TestWorkloadProfileClientResolvesCachesAndSelectsLocally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.State != "active" || result.KeyID != keyID || len(result.Profiles) != 1 || result.PolicyFingerprintSHA256 != WorkloadProfilePolicyFingerprint(policy) {
+	if result.State != "active" || result.KeyID != keyID || result.SigningKID != "manual-generic-kid" || len(result.Profiles) != 1 || result.PolicyFingerprintSHA256 != WorkloadProfilePolicyFingerprint(policy) {
 		t.Fatalf("result=%#v", result)
 	}
 	profile, err := result.Select(http.MethodGet, "/api/customers?active=true")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if profile.KeyID != keyID || profile.RequestBaseURL != "https://auth.example.test" || !profile.Matches(http.MethodGet, "/api/customers") {
+	if profile.KeyID != "manual-generic-kid" || profile.RequestBaseURL != "https://auth.example.test" || !profile.Matches(http.MethodGet, "/api/customers") {
 		t.Fatalf("selected profile=%#v", profile)
 	}
 	if _, err := result.Select(http.MethodPost, "/api/customers"); err == nil || err.Error() != "workload_profile_not_found" {
@@ -147,7 +147,7 @@ func TestWorkloadProfileClientReturnsPendingWithoutCaching(t *testing.T) {
 			case WorkloadProfileChallengePath:
 				return workloadProfileHTTPResponse(http.StatusCreated, `{"transcript_version":"trustplane-workload-profile-resolution-pop-v1","challenge_id":"wpr-challenge-pending","nonce":"nonce-pending","issued_at_unix":1760000000,"expires_at_unix":1760000120}`, "no-store"), nil
 			case WorkloadProfileResolvePath:
-				response := workloadProfileHTTPResponse(http.StatusOK, `{"state":"pending","policy_fingerprint_sha256":"sha256:d7f60ca8aa8bea88c50f398650819a077890829fee871ddfae29fb8a61a637a3","key_id":"key-pending","key_expires_at_unix":1760003600,"refresh_at_unix":1760000300,"retry_after_seconds":15,"profiles":[]}`, "no-store")
+				response := workloadProfileHTTPResponse(http.StatusOK, `{"state":"pending","policy_fingerprint_sha256":"sha256:d7f60ca8aa8bea88c50f398650819a077890829fee871ddfae29fb8a61a637a3","key_id":"key-pending","signing_kid":"pending-kid","key_expires_at_unix":1760003600,"refresh_at_unix":1760000300,"retry_after_seconds":15,"profiles":[]}`, "no-store")
 				response.Header.Set("Retry-After", "15")
 				return response, nil
 			default:
@@ -203,7 +203,7 @@ func TestWorkloadProfileClientRejectsWrongBindingAndMissingNoStore(t *testing.T)
 
 func TestSelectWorkloadProfileRejectsZeroAndAmbiguousMatches(t *testing.T) {
 	now := time.Unix(1_760_000_000, 0).UTC()
-	profile := WorkloadSigningProfile{ProfileID: "wpr:one", ProfileVersion: WorkloadSigningProfileVersion, AuthBaseURL: "https://auth.example.test", KeyID: "key-1", Subject: "workload:one", Issuer: "issuer", TrustDomain: "domain", Audience: "aud", CanonicalRouteID: "route-1", Method: "GET", RouteMatchType: "Exact", RoutePath: "/api/customers", AcknowledgedTargetConfigurationVersion: 1, ExpiresAt: now.Add(time.Hour), RefreshAt: now.Add(time.Minute)}
+	profile := WorkloadSigningProfile{ProfileID: "wpr:one", ProfileVersion: WorkloadSigningProfileVersion, AuthBaseURL: "https://auth.example.test", KeyID: "key-1", KID: "manual-generic-kid", Subject: "workload:one", Issuer: "issuer", TrustDomain: "domain", Audience: "aud", CanonicalRouteID: "route-1", Method: "GET", RouteMatchType: "Exact", RoutePath: "/api/customers", AcknowledgedTargetConfigurationVersion: 1, ExpiresAt: now.Add(time.Hour), RefreshAt: now.Add(time.Minute)}
 	if _, err := SelectWorkloadProfile([]WorkloadSigningProfile{profile}, http.MethodGet, "/api/orders"); err == nil || err.Error() != "workload_profile_not_found" {
 		t.Fatalf("zero-match error=%v", err)
 	}
@@ -216,7 +216,7 @@ func TestWorkloadSigningProfileRejectsTemplateRouteMatchType(t *testing.T) {
 	now := time.Unix(1_760_000_000, 0).UTC()
 	profile := WorkloadSigningProfile{
 		ProfileID: "wpr:template", ProfileVersion: WorkloadSigningProfileVersion,
-		AuthBaseURL: "https://auth.example.test", KeyID: "key-1",
+		AuthBaseURL: "https://auth.example.test", KeyID: "key-1", KID: "manual-generic-kid",
 		Subject: "workload:one", Issuer: "issuer", TrustDomain: "domain", Audience: "aud",
 		CanonicalRouteID: "route-1", Method: "GET", RouteMatchType: "Template", RoutePath: "/api/{customer}",
 		AcknowledgedTargetConfigurationVersion: 1, ExpiresAt: now.Add(time.Hour), RefreshAt: now.Add(time.Minute),
@@ -265,11 +265,12 @@ func activeWorkloadProfileResponse(policy, keyID string, now time.Time) string {
 		"state":                     "active",
 		"policy_fingerprint_sha256": WorkloadProfilePolicyFingerprint(policy),
 		"key_id":                    keyID,
+		"signing_kid":               "manual-generic-kid",
 		"key_expires_at_unix":       now.Add(time.Hour).Unix(),
 		"refresh_at_unix":           now.Add(time.Minute).Unix(),
 		"profiles": []map[string]any{{
 			"profile_id": "wpr:sha256:customers", "profile_version": WorkloadSigningProfileVersion,
-			"auth_base_url": "https://auth.example.test", "key_id": keyID,
+			"auth_base_url": "https://auth.example.test", "key_id": keyID, "kid": "manual-generic-kid",
 			"subject": "workload:customers", "issuer": "https://issuer.example.test", "trust_domain": "example.test", "audience": "customers-api",
 			"canonical_route_id": "customers.get", "method": "GET", "route_match_type": "Exact", "route_path": "/api/customers",
 			"acknowledged_target_configuration_version": 7, "expires_at_unix": now.Add(time.Hour).Unix(), "refresh_at_unix": now.Add(time.Minute).Unix(),
