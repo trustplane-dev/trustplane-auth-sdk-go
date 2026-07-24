@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.3
+
+- Add workload-profile resolution for an enrolled workload key, including the profile key identifier required for signing.
+- Add enrollment key rotation and resumable rotation lifecycle support.
+
 ## 0.2.2
 
 - Establish the initial stable Go SDK release.

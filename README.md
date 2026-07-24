@@ -14,14 +14,14 @@ The source API supports:
 - compact JWT, AWS IID, and Azure IMDS enrollment proof values;
 - broker IPC v1 request building, Unix-socket calls, and adapter-ready headers.
 
-Published packages can lag source changes. Pin a verified release or use a local checkout when evaluating unreleased APIs.
+Pin a verified release for production use.
 
 ## Install
 
 Install a verified release with an explicit module version:
 
 ```sh
-go get github.com/trustplane-dev/trustplane-auth-sdk-go@v0.2.2
+go get github.com/trustplane-dev/trustplane-auth-sdk-go@v0.2.3
 ```
 
 ## Signed request from a key grant
