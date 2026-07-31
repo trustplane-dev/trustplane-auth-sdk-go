@@ -69,6 +69,7 @@ type WorkloadSigningProfile struct {
 	ProfileVersion                         string    `json:"profile_version"`
 	AuthBaseURL                            string    `json:"auth_base_url"`
 	KeyID                                  string    `json:"key_id"`
+	Kid                                    string    `json:"kid"`
 	Subject                                string    `json:"subject"`
 	Issuer                                 string    `json:"issuer"`
 	TrustDomain                            string    `json:"trust_domain"`
@@ -85,11 +86,19 @@ type WorkloadSigningProfile struct {
 // SigningProfile adapts this public workload profile to the existing
 // ProtectedClient without altering legacy key-grant profile behavior.
 func (p WorkloadSigningProfile) SigningProfile() SigningProfile {
+	// The passport is signed under the resolve-issued signing kid (ta-g1-*),
+	// which the adapter resolves against trust material. It is distinct from
+	// key_id (ta-key-*), the Control-side handle. Fall back to key_id only for
+	// older Control revisions that predate signing_kid.
+	signingKid := p.Kid
+	if signingKid == "" {
+		signingKid = p.KeyID
+	}
 	return SigningProfile{
 		State:                      "active",
 		KeyExpiresAt:               p.ExpiresAt.UTC().Format(time.RFC3339),
 		RequestBaseURL:             p.AuthBaseURL,
-		KeyID:                      p.KeyID,
+		KeyID:                      signingKid,
 		Subject:                    p.Subject,
 		TrustDomain:                p.TrustDomain,
 		Issuer:                     p.Issuer,
@@ -241,6 +250,7 @@ type workloadProfileResolveResponse struct {
 	State                   string                           `json:"state"`
 	PolicyFingerprintSHA256 string                           `json:"policy_fingerprint_sha256"`
 	KeyID                   string                           `json:"key_id"`
+	SigningKid              string                           `json:"signing_kid"`
 	KeyExpiresAtUnix        int64                            `json:"key_expires_at_unix"`
 	RefreshAtUnix           int64                            `json:"refresh_at_unix"`
 	RetryAfterSeconds       int64                            `json:"retry_after_seconds,omitempty"`
@@ -252,6 +262,7 @@ type workloadProfileResponseProfile struct {
 	ProfileVersion                         string `json:"profile_version"`
 	AuthBaseURL                            string `json:"auth_base_url"`
 	KeyID                                  string `json:"key_id"`
+	Kid                                    string `json:"kid"`
 	Subject                                string `json:"subject"`
 	Issuer                                 string `json:"issuer"`
 	TrustDomain                            string `json:"trust_domain"`
@@ -492,7 +503,7 @@ func validateWorkloadProfileResponse(response workloadProfileResolveResponse, po
 	for _, rawProfile := range response.Profiles {
 		profile := WorkloadSigningProfile{
 			ProfileID: rawProfile.ProfileID, ProfileVersion: rawProfile.ProfileVersion, AuthBaseURL: rawProfile.AuthBaseURL,
-			KeyID: rawProfile.KeyID, Subject: rawProfile.Subject, Issuer: rawProfile.Issuer, TrustDomain: rawProfile.TrustDomain,
+			KeyID: rawProfile.KeyID, Kid: rawProfile.Kid, Subject: rawProfile.Subject, Issuer: rawProfile.Issuer, TrustDomain: rawProfile.TrustDomain,
 			Audience: rawProfile.Audience, CanonicalRouteID: rawProfile.CanonicalRouteID, Method: rawProfile.Method,
 			RouteMatchType: rawProfile.RouteMatchType, RoutePath: rawProfile.RoutePath,
 			AcknowledgedTargetConfigurationVersion: rawProfile.AcknowledgedTargetConfigurationVersion,
